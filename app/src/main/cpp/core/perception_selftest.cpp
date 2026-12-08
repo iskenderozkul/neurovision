@@ -4,11 +4,14 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 
+#include "core/frame.h"
 #include "event/event_engine.h"
 #include "motion/motion_engine.h"
+#include "pointmap/point_map.h"
 
 namespace recon {
 namespace {
@@ -139,6 +142,78 @@ std::string runPerceptionSelfTest() {
             std::fabs(st.flowDx) < 1.f && std::fabs(st.flowDy) < 1.f &&
                 st.direction == 0,
             fmt("dx=%.2f dy=%.2f dir=%d", st.flowDx, st.flowDy, st.direction)));
+    }
+
+    // ---------------- Point map (synthetic test input only) ----------------
+    {
+        constexpr int kCamW = 640, kCamH = 480, kDw = 160, kDh = 120;
+        auto makeFrame = [&](int64_t ts, float tx) {
+            FrameInput f;
+            f.width = kCamW;
+            f.height = kCamH;
+            f.y.assign(static_cast<size_t>(kCamW) * kCamH, 120);
+            f.u.assign(static_cast<size_t>(kCamW / 2) * (kCamH / 2), 128);
+            f.v.assign(static_cast<size_t>(kCamW / 2) * (kCamH / 2), 128);
+            f.timestampNs = ts;
+            f.depthTimestampNs = ts;
+            f.tx = tx;
+            f.tracking = true;
+            f.depthWidth = kDw;
+            f.depthHeight = kDh;
+            f.depthMm.assign(static_cast<size_t>(kDw) * kDh, 1000);  // wall at 1 m
+            for (int y = 40; y < 80; ++y)
+                for (int x = 60; x < 100; ++x) f.depthMm[static_cast<size_t>(y) * kDw + x] = 600;
+            f.depthMm[static_cast<size_t>(20) * kDw + 20] = 2000;  // isolated flyer
+            f.Kdepth.fx = 120.f; f.Kdepth.fy = 120.f;
+            f.Kdepth.cx = 80.f;  f.Kdepth.cy = 60.f;
+            f.Kdepth.width = kDw; f.Kdepth.height = kDh;
+            return f;
+        };
+        std::vector<int8_t> ev(static_cast<size_t>(kWidth) * kHeight, 0);
+        for (int y = 0; y < kHeight; ++y)
+            for (int x = 0; x < kWidth / 2; ++x) ev[static_cast<size_t>(y) * kWidth + x] = 1;
+
+        PointMap map;
+        int64_t ts = 1000000000LL;
+        for (int i = 0; i < 3; ++i, ts += 33000000LL) map.integrate(makeFrame(ts, 0.f), ev.data(), kWidth, kHeight);
+        map.integrate(makeFrame(ts, 0.f), ev.data(), kWidth, kHeight);
+        ts += 33000000LL;
+        const auto once = map.snapshot();
+        // Force a publish of the single-observation state.
+        PointMap::Stats s1 = map.stats();
+        (void)s1;
+        map.integrate(makeFrame(ts, 0.001f), ev.data(), kWidth, kHeight);
+        ts += 33000000LL;
+        // Another frame after the publish interval makes the snapshot current.
+        struct timespec pause{0, 260000000};
+        nanosleep(&pause, nullptr);
+        map.integrate(makeFrame(ts, 0.002f), ev.data(), kWidth, kHeight);
+        ts += 33000000LL;
+        const auto snap = map.snapshot();
+        const PointMap::Stats s = map.stats();
+        float zmin = 0.f, zmax = -10.f;
+        int far = 0;
+        for (const auto& v : snap->vertices) {
+            zmin = std::min(zmin, v.pz);
+            zmax = std::max(zmax, v.pz);
+            if (v.pz < -1.5f) ++far;
+        }
+        checks.push_back(check(
+            "pmap_accumulate", s.visiblePoints > 1000 && zmin > -1.05f && zmax < -0.55f,
+            fmt("visible=%d cells=%d z=[%.3f,%.3f]", s.visiblePoints, s.cells, zmin, zmax)));
+        checks.push_back(check("pmap_flyer_rejected", far == 0, fmt("far_points=%d", far)));
+        checks.push_back(check(
+            "pmap_contour_share",
+            s.edgePoints > 0 && s.edgePoints < s.visiblePoints,
+            fmt("contour=%d of %d (left half fired)", s.edgePoints, s.visiblePoints)));
+        report += fmt("  point map: first_publish=%zu integrate=%.2f ms traj=%d\n",
+                      once ? once->vertices.size() : 0, s.integrateMs, s.trajectoryPoints);
+
+        // A one-metre pose jump between frames is a relocalisation: new map.
+        map.integrate(makeFrame(ts, 1.5f), ev.data(), kWidth, kHeight);
+        const PointMap::Stats after = map.stats();
+        checks.push_back(check("pmap_relocalise_reset", after.cells == 0,
+                               fmt("cells_after_jump=%d", after.cells)));
     }
 
     int passed = 0;

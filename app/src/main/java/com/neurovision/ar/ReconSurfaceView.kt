@@ -12,6 +12,7 @@ import com.neurovision.recon.NeuroMetrics
 import com.neurovision.recon.ReconAnchor
 import com.neurovision.recon.ReconMetrics
 import com.neurovision.recon.RenderMode
+import com.neurovision.recon.WorldMetrics
 import com.google.ar.core.Config
 import com.google.ar.core.Session
 import java.io.File
@@ -47,6 +48,9 @@ class ReconSurfaceView @JvmOverloads constructor(
     private val neuroFloats = FloatArray(12)
     private val neuroInts = IntArray(4)
     private val trackBuffer = FloatArray(96 * 4)
+    private val worldFloats = FloatArray(3)
+    private val worldInts = IntArray(6)
+    private val loadedInts = IntArray(2)
 
     init {
         setEGLContextClientVersion(3)
@@ -159,13 +163,72 @@ class ReconSurfaceView @JvmOverloads constructor(
         glRenderer.resetReconstruction()
     }
 
-    fun setWorldView(active: Boolean, points: Boolean) {
-        glRenderer.setWorldView(active, points)
+    fun setWorldView(active: Boolean, layers: Int, pointSize: Float) {
+        glRenderer.setWorldView(active, layers, pointSize)
     }
 
     fun orbitBy(dYaw: Float, dPitch: Float) {
         glRenderer.orbitBy(dYaw, dPitch)
     }
+
+    fun panBy(dx: Float, dy: Float) {
+        glRenderer.panBy(dx, dy)
+    }
+
+    /** Blocking: call off the main thread. Null when there is nothing to write. */
+    fun exportPointCloud(): File? {
+        val directory = exportsDirectory() ?: return null
+        val file = File(directory, "cloud_${stamp()}.ply")
+        return if (glRenderer.exportPointCloud(file.absolutePath)) file else null
+    }
+
+    /**
+     * Saves everything measured in this session into one folder: TSDF mesh
+     * (PLY), accumulated point map (PLY), camera path (CSV) and a short info
+     * file. Blocking (the mesh export re-meshes on the worker); call off the
+     * main thread. Returns the folder, or null when nothing was written.
+     */
+    fun saveSession(info: String): File? {
+        val root = exportsDirectory() ?: return null
+        val folder = File(root, "session_${stamp()}")
+        if (!folder.mkdirs()) return null
+        val mesh = glRenderer.exportMesh(File(folder, "mesh.ply").absolutePath, "PLY")
+        val cloud = glRenderer.exportPointCloud(File(folder, "cloud.ply").absolutePath)
+        val path = glRenderer.exportTrajectory(File(folder, "trajectory.csv").absolutePath)
+        runCatching {
+            File(folder, "info.txt").writeText(
+                info + "\nmesh=$mesh cloud=$cloud trajectory=$path\n"
+            )
+        }
+        if (!mesh && !cloud && !path) {
+            folder.deleteRecursively()
+            return null
+        }
+        return folder
+    }
+
+    /** Blocking parse; call off the main thread. Returns "" or an error. */
+    fun loadModel(file: File): String = glRenderer.loadModel(file.absolutePath)
+
+    fun closeLoaded() = glRenderer.closeLoaded()
+
+    /** Every PLY/OBJ written by this app, newest first (also inside sessions). */
+    fun savedModels(): List<File> {
+        val root = exportsDirectory() ?: return emptyList()
+        return root.walkTopDown()
+            .maxDepth(2)
+            .filter { it.isFile && (it.extension.equals("ply", true) || it.extension.equals("obj", true)) }
+            .sortedByDescending { it.lastModified() }
+            .toList()
+    }
+
+    private fun exportsDirectory(): File? {
+        val directory = File(context.getExternalFilesDir(null) ?: context.filesDir, "exports")
+        if (!directory.exists() && !directory.mkdirs()) return null
+        return directory
+    }
+
+    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     fun zoomBy(factor: Float) {
         glRenderer.zoomBy(factor)
@@ -191,28 +254,56 @@ class ReconSurfaceView @JvmOverloads constructor(
 
     fun isTracking(): Boolean = glRenderer.tracking
 
-    fun snapshotMetrics(): ReconMetrics {
+    /**
+     * [withDepthPreview] / [withEventPreview] build the preview bitmaps only for
+     * the screen that shows them; rotating and copying 77k pixels every tick
+     * on screens that never draw them was pure UI-thread cost.
+     */
+    fun snapshotMetrics(
+        withDepthPreview: Boolean = true,
+        withEventPreview: Boolean = true
+    ): ReconMetrics {
         val (floats, ints) = glRenderer.snapshotMetrics()
         val hasNative = glRenderer.nativeHandle != 0L
 
         var depthBitmap: Bitmap? = null
         var confidenceBitmap: Bitmap? = null
         var neuro = NeuroMetrics()
+        var world = WorldMetrics()
         if (hasNative) {
-            glRenderer.fetchPreview(depthPixels, confidencePixels)
-            // Same 90° CW display rotation as the event map: the depth grid is
-            // in sensor orientation, the app is portrait.
-            rotatePreview(depthPixels, rotatedDepthPixels, PREVIEW_W, PREVIEW_H)
-            rotatePreview(confidencePixels, rotatedConfidencePixels, PREVIEW_W, PREVIEW_H)
-            depthBitmap = Bitmap.createBitmap(
-                rotatedDepthPixels, PREVIEW_H, PREVIEW_W, Bitmap.Config.ARGB_8888
-            )
-            confidenceBitmap = Bitmap.createBitmap(
-                rotatedConfidencePixels, PREVIEW_H, PREVIEW_W, Bitmap.Config.ARGB_8888
+            if (withDepthPreview) {
+                glRenderer.fetchPreview(depthPixels, confidencePixels)
+                // Same 90° CW display rotation as the event map: the depth grid
+                // is in sensor orientation, the app is portrait.
+                rotatePreview(depthPixels, rotatedDepthPixels, PREVIEW_W, PREVIEW_H)
+                rotatePreview(confidencePixels, rotatedConfidencePixels, PREVIEW_W, PREVIEW_H)
+                depthBitmap = Bitmap.createBitmap(
+                    rotatedDepthPixels, PREVIEW_H, PREVIEW_W, Bitmap.Config.ARGB_8888
+                )
+                confidenceBitmap = Bitmap.createBitmap(
+                    rotatedConfidencePixels, PREVIEW_H, PREVIEW_W, Bitmap.Config.ARGB_8888
+                )
+            }
+
+            glRenderer.worldStats(worldFloats, worldInts)
+            val hasLoaded = glRenderer.loadedInfo(loadedInts)
+            world = WorldMetrics(
+                visiblePoints = worldInts[0],
+                cells = worldInts[1],
+                contourPoints = worldInts[2],
+                trajectoryPoints = worldInts[3],
+                framesIntegrated = worldInts[4],
+                mapFull = worldInts[5] != 0,
+                trajectoryLengthM = worldFloats[0],
+                integrateMs = worldFloats[1],
+                perceptionFps = worldFloats[2],
+                loadedVertices = if (hasLoaded) loadedInts[0] else 0,
+                loadedTriangles = if (hasLoaded) loadedInts[1] else 0,
+                viewingLoaded = hasLoaded
             )
 
             glRenderer.neuroStats(neuroFloats, neuroInts)
-            glRenderer.fetchEventPreview(eventPixels)
+            if (withEventPreview) glRenderer.fetchEventPreview(eventPixels)
             val trackCount = glRenderer.fetchMotionTracks(trackBuffer)
             // The CPU camera image is in sensor orientation (landscape), while
             // the app is locked to portrait. The event map is rotated 90° CW
@@ -221,7 +312,12 @@ class ReconSurfaceView @JvmOverloads constructor(
             // transform, not new data.
             val displayFlowDx = -neuroFloats[7]
             val displayFlowDy = neuroFloats[6]
-            rotateEventPreview(eventPixels, rotatedEventPixels)
+            val eventBitmap = if (withEventPreview) {
+                rotateEventPreview(eventPixels, rotatedEventPixels)
+                Bitmap.createBitmap(rotatedEventPixels, EVENT_H, EVENT_W, Bitmap.Config.ARGB_8888)
+            } else {
+                null
+            }
             neuro = NeuroMetrics(
                 eventRate = neuroFloats[0],
                 eventDensity = neuroFloats[1],
@@ -239,9 +335,7 @@ class ReconSurfaceView @JvmOverloads constructor(
                 negCount = neuroInts[1],
                 featureCount = neuroInts[2],
                 motionDirection = displayDirection(displayFlowDx, displayFlowDy),
-                eventPreview = Bitmap.createBitmap(
-                    rotatedEventPixels, EVENT_H, EVENT_W, Bitmap.Config.ARGB_8888
-                ),
+                eventPreview = eventBitmap,
                 motionTracks = trackBuffer.take(trackCount * 4),
                 trackToNdc = glRenderer.trackTransform()
             )
@@ -262,7 +356,9 @@ class ReconSurfaceView @JvmOverloads constructor(
             scanning = scanning,
             depthPreview = depthBitmap,
             confidencePreview = confidenceBitmap,
-            neuro = neuro
+            neuro = neuro,
+            world = world,
+            depthApiSupported = glRenderer.depthApiEnabled
         )
     }
 

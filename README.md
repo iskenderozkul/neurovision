@@ -7,8 +7,20 @@
 
 ## ⬇ En güncel indirilebilir APK / Latest downloadable APK
 
-**En son sürüm:** **NeuroVision 0.1.0** (`versionCode 1`, debug APK, `com.neurovision.app`).  
-**Latest version:** **NeuroVision 0.1.0** (`versionCode 1`, debug APK, `com.neurovision.app`).
+**En son sürüm:** **NeuroVision 0.2.0** (`versionCode 2`, debug APK, `com.neurovision.app`).  
+**Latest version:** **NeuroVision 0.2.0** (`versionCode 2`, debug APK, `com.neurovision.app`).
+
+### 0.2.0 — Yenilikler / What's new
+
+> Derlendi (`assembleDebug` BUILD SUCCESSFUL) ve native öz-test ikilisi derlendi; **gerçek telefonda henüz ölçülmedi.**
+> Built and the native self-test binary compiles; **not yet measured on a real phone.**
+
+- **Kalıcı 3D nokta haritası / Persistent point map** (`cpp/pointmap/`): ölçülen ARCore derinliği her karede dünya uzayına taşınır ve 1.5 cm hücrelerde **birikir** (eskiden yalnızca son karenin event noktaları gösteriliyordu ve harita hiç büyümüyordu). Bir hücre ancak **en az iki ayrı karede** ölçülünce görünür; komşularıyla uyuşmayan tekil “flyer” pikseller atılır; relokalizasyonda harita TSDF gibi sıfırlanır. Event (DVS) alan hücreler **kontur** olarak işaretlenir. Hiçbir piksel interpolasyonla üretilmez.
+- **3D Dünya ekranı / 3D World screen**: artık gerçek TSDF **mesh**'i + nokta haritası + **kamera yörüngesi** + anlık kamera piramidi + 0.5 m zemin ızgarası çizilir; katmanlar (Mesh / Nokta / Kontur / Yörünge / Izgara) ve nokta boyutu ekrandan seçilir; 1 parmak döndürür, 2 parmak kaydırır/yakınlaştırır. (Önceki sürümde mesh ve event bulutu aynı GL tamponunu paylaştığı için yanlış veri çizilebiliyordu; ayrıldı.)
+- **Ayrı algı iş parçacığı / Separate perception thread**: event motoru, optik akış ve nokta haritası artık TSDF füzyonundan (60–120 ms/kare) bağımsız çalışır; event akışı füzyon hızına değil kamera hızına bağlıdır. Kare kopyalanmaz, iki iş parçacığı aynı değişmez kareyi paylaşır.
+- **Kaydet / aç / Save & reopen**: mesh (PLY/OBJ), nokta bulutu (ikili PLY), **tüm oturum** (mesh + bulut + yörünge CSV + bilgi) klasörü; kayıtlı PLY/OBJ dosyaları uygulama içinde **yeniden açılıp** 3D ekranda incelenebilir. Tüm yazma işlemleri arka planda (UI donması/ANR yok).
+- **Arayüz / UI**: Canlı ekranda ince durum satırı (takip, derinlik kaynağı, nokta/üçgen sayısı) ve tarama ilerlemiyorsa tek cümlelik yönlendirme; canlı görünüm modu (Mesh / Tel / Normal / Uzaklık / Yalnız kamera); **Tanı** ekranı artık gerçek canlı ölçümleri ve öz-test sonucunu gösterir; önizleme bitmap'leri yalnızca onları gösteren ekranda üretilir.
+- Öz-test: `perception_selftest` nokta haritası kontrolleri ile genişletildi (birikim, flyer reddi, kontur payı, relokalizasyon sıfırlama) — sentetik test girdisi, gerçek kamera verisi değildir.
 
 - **İndir / Download:** [https://github.com/iskenderozkul/neurovision/raw/main/dist/NeuroVision-latest.apk](https://github.com/iskenderozkul/neurovision/raw/main/dist/NeuroVision-latest.apk)
 - **Dosya / File:** `dist/NeuroVision-latest.apk` (+ zaman damgalı kopyalar / timestamped copies under `dist/`)

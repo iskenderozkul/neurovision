@@ -31,7 +31,28 @@ public:
                 const std::shared_ptr<const MeshData>& mesh,
                 const std::shared_ptr<const MeshData>& dynamicMesh);
 
+    // Free-orbit 3D world view (no camera image). Flags select the layers:
+    // kWorldMesh, kWorldPoints, kWorldEdgesOnly, kWorldTrajectory, kWorldGrid,
+    // kWorldFrustum. `trajectory` is xyz triples; `cameraPose` column-major
+    // camera-to-world (may be null).
+    static constexpr int kWorldMesh = 1;
+    static constexpr int kWorldPoints = 2;
+    static constexpr int kWorldEdgesOnly = 4;
+    static constexpr int kWorldTrajectory = 8;
+    static constexpr int kWorldGrid = 16;
+    static constexpr int kWorldFrustum = 32;
+    void renderWorld(const float* view, const float* projection, int width, int height,
+                     int flags, float pointSize,
+                     const std::shared_ptr<const MeshData>& mesh,
+                     const std::shared_ptr<const MeshData>& cloud,
+                     const std::shared_ptr<const std::vector<float>>& trajectory,
+                     const float* cameraPose, const float* bounds);
+
 private:
+    void drawCloud(const std::shared_ptr<const MeshData>& cloud, const float* mvp,
+                   const float* cameraPos, float pointSize, bool edgesOnly);
+    void drawLines(const float* mvp, const std::vector<float>& xyz, GLenum primitive,
+                   float r, float g, float b, float a);
     GLuint compileShader(GLenum type, const char* source);
     GLuint linkProgram(const char* vertex, const char* fragment);
     void resetHandles();
@@ -68,6 +89,20 @@ private:
     GLuint anchorVao_ = 0;
     GLuint anchorVbo_ = 0;
     GLuint anchorVertexCount_ = 0;
+
+    // Point map: its own buffer so mesh and cloud never overwrite each
+    // other's upload (they shared one VBO and version counter before).
+    GLuint cloudVao_ = 0;
+    GLuint cloudVbo_ = 0;
+    uint32_t uploadedCloudVersion_ = 0;
+    GLsizei cloudCount_ = 0;
+
+    // Trajectory / grid / frustum lines (position only).
+    GLuint lineVao_ = 0;
+    GLuint lineVbo_ = 0;
+
+    GLint meshPointSizeLoc_ = -1;
+    GLint meshMinAlphaLoc_ = -1;
 
     GLint bgPosLoc_ = -1;
     GLint bgUvLoc_ = -1;

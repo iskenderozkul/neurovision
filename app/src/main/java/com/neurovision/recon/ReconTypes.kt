@@ -6,18 +6,46 @@ import android.graphics.Bitmap
  * Render modes handed to the native overlay shader.
  * [nativeId] must stay in sync with GLRenderer::render in gl/renderer.cpp.
  *
- * 0 AR overlay, 1 wireframe, 2 normals, 3 depth heatmap, 4 world point cloud,
- * 5 world mesh. Modes 4/5 are drawn by the free orbit camera without the
- * camera background.
+ * 0 AR overlay, 1 wireframe, 2 normals, 3 depth heatmap, 7 camera only.
+ * The 3D world screen is drawn by NativeRecon.renderWorld instead.
  */
 enum class RenderMode(val title: String, val nativeId: Int) {
-    AR_OVERLAY("AR", 0),
-    WIREFRAME("Wire", 1),
+    AR_OVERLAY("Mesh", 0),
+    WIREFRAME("Tel", 1),
     NORMALS("Normal", 2),
-    DEPTH_HEATMAP("Depth", 3);
+    DEPTH_HEATMAP("Uzaklık", 3),
+    CAMERA_ONLY("Kamera", 7);
 
     fun next(): RenderMode = values()[(ordinal + 1) % values().size]
 }
+
+/** Layer bits for NativeRecon.renderWorld; must match GLRenderer::kWorld*. */
+object WorldLayers {
+    const val MESH = 1
+    const val POINTS = 2
+    const val EDGES_ONLY = 4
+    const val TRAJECTORY = 8
+    const val GRID = 16
+    const val FRUSTUM = 32
+    const val VIEW_LOADED = 64
+    const val DEFAULT = MESH or POINTS or TRAJECTORY or GRID or FRUSTUM
+}
+
+/** Accumulated world model numbers (point map + trajectory). */
+data class WorldMetrics(
+    val visiblePoints: Int = 0,
+    val cells: Int = 0,
+    val contourPoints: Int = 0,
+    val trajectoryPoints: Int = 0,
+    val trajectoryLengthM: Float = 0f,
+    val framesIntegrated: Int = 0,
+    val integrateMs: Float = 0f,
+    val perceptionFps: Float = 0f,
+    val mapFull: Boolean = false,
+    val loadedVertices: Int = 0,
+    val loadedTriangles: Int = 0,
+    val viewingLoaded: Boolean = false
+)
 
 /** World-locked AR anchor as exposed to the UI. */
 data class ReconAnchor(
@@ -30,11 +58,11 @@ data class ReconAnchor(
 
 /** Bottom navigation of the app. */
 enum class NeuroScreen(val title: String) {
-    LIVE("Live"),
+    LIVE("Canlı"),
     EVENTS("Event"),
-    DEPTH("Depth"),
+    DEPTH("Derinlik"),
     WORLD("3D"),
-    DIAG("Diag")
+    DIAG("Tanı")
 }
 
 /**
@@ -102,7 +130,9 @@ data class ReconMetrics(
     val scanning: Boolean = false,
     val depthPreview: Bitmap? = null,
     val confidencePreview: Bitmap? = null,
-    val neuro: NeuroMetrics = NeuroMetrics()
+    val neuro: NeuroMetrics = NeuroMetrics(),
+    val world: WorldMetrics = WorldMetrics(),
+    val depthApiSupported: Boolean = false
 ) {
     val depthSourceLabel: String
         get() = when (depthSource) {

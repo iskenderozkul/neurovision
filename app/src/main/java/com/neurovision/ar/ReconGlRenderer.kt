@@ -46,10 +46,13 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     // background is not drawn, but ARCore keeps tracking and the worker keeps
     // integrating frames, so leaving the screen returns to the live scan.
     @Volatile private var worldView = false
-    @Volatile private var worldPoints = false
+    @Volatile private var worldLayers = com.neurovision.recon.WorldLayers.DEFAULT
+    @Volatile private var pointSize = 3f
     @Volatile private var orbitYaw = 0.65f
     @Volatile private var orbitPitch = 0.45f
     @Volatile private var orbitZoom = 1f
+    @Volatile private var panX = 0f
+    @Volatile private var panY = 0f
 
     // Depth under the screen centre, in metres; 0 while unknown. ARCore hit
     // tests need a tracked plane or depth point, and a fresh scan often has
@@ -113,9 +116,10 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         renderMode = mode
     }
 
-    fun setWorldView(active: Boolean, points: Boolean) {
+    fun setWorldView(active: Boolean, layers: Int, pointSizePx: Float) {
         worldView = active
-        worldPoints = points
+        worldLayers = layers
+        pointSize = pointSizePx
     }
 
     fun orbitBy(dYaw: Float, dPitch: Float) {
@@ -124,13 +128,52 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     }
 
     fun zoomBy(factor: Float) {
-        orbitZoom = (orbitZoom * factor).coerceIn(0.3f, 5f)
+        orbitZoom = (orbitZoom * factor).coerceIn(0.2f, 8f)
+    }
+
+    /** Pan in screen pixels; converted to viewport-height fractions. */
+    fun panBy(dxPx: Float, dyPx: Float) {
+        val h = viewportHeight.toFloat().coerceAtLeast(1f)
+        panX += dxPx / h / orbitZoom
+        panY += dyPx / h / orbitZoom
     }
 
     fun resetOrbit() {
         orbitYaw = 0.65f
         orbitPitch = 0.45f
         orbitZoom = 1f
+        panX = 0f
+        panY = 0f
+    }
+
+    fun worldStats(floats: FloatArray, ints: IntArray) {
+        val handle = nativeHandle
+        if (handle != 0L) NativeRecon.worldStats(handle, floats, ints)
+    }
+
+    fun loadedInfo(ints: IntArray): Boolean {
+        val handle = nativeHandle
+        return handle != 0L && NativeRecon.loadedInfo(handle, ints)
+    }
+
+    fun exportPointCloud(path: String): Boolean {
+        val handle = nativeHandle
+        return handle != 0L && NativeRecon.exportPointCloud(handle, path)
+    }
+
+    fun exportTrajectory(path: String): Boolean {
+        val handle = nativeHandle
+        return handle != 0L && NativeRecon.exportTrajectory(handle, path)
+    }
+
+    fun loadModel(path: String): String {
+        val handle = nativeHandle
+        return if (handle != 0L) NativeRecon.loadModel(handle, path) else "motor hazır değil"
+    }
+
+    fun closeLoaded() {
+        val handle = nativeHandle
+        if (handle != 0L) NativeRecon.closeLoaded(handle)
     }
 
     /**
@@ -246,6 +289,11 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
     override fun onDrawFrame(gl: GL10?) {
         val handle = nativeHandle
         val activeSession = session
+        // A reopened model can be viewed without a live AR session.
+        if (handle != 0L && activeSession == null && worldView) {
+            drawWorld(handle)
+            return
+        }
         if (handle == 0L || activeSession == null) {
             GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
             GLES30.glClearColor(0.02f, 0.03f, 0.05f, 1f)
@@ -277,23 +325,26 @@ class ReconGlRenderer : GLSurfaceView.Renderer {
         updateAnchorSnapshot()
 
         if (worldView) {
-            val aspect = viewportWidth.toFloat().coerceAtLeast(1f) /
-                viewportHeight.toFloat().coerceAtLeast(1f)
-            if (NativeRecon.orbitView(
-                    handle, orbitYaw, orbitPitch, orbitZoom, aspect,
-                    viewMatrix, projectionMatrix
-                )
-            ) {
-                NativeRecon.render(
-                    handle, 0, viewMatrix, projectionMatrix, backgroundUv,
-                    viewportWidth, viewportHeight,
-                    6, FloatArray(0)  // mode 6 = measured event cloud (points + anchor)
-                )
-            }
+            drawWorld(handle)
             return
         }
 
         draw(frame, camera, handle)
+    }
+
+    private fun drawWorld(handle: Long) {
+        val aspect = viewportWidth.toFloat().coerceAtLeast(1f) /
+            viewportHeight.toFloat().coerceAtLeast(1f)
+        if (NativeRecon.orbitView(
+                handle, orbitYaw, orbitPitch, orbitZoom, panX, panY, aspect,
+                viewMatrix, projectionMatrix
+            )
+        ) {
+            NativeRecon.renderWorld(
+                handle, viewMatrix, projectionMatrix, viewportWidth, viewportHeight,
+                worldLayers, pointSize
+            )
+        }
     }
 
     private fun submitCameraFrame(frame: Frame, camera: Camera, handle: Long) {

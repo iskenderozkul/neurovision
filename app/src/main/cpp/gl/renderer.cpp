@@ -2,8 +2,11 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <vector>
 
 #include "math/math.h"
 
@@ -49,12 +52,16 @@ layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec4 aColor;
 uniform mat4 uMvp;
+uniform float uPointSize;
 out vec3 vWorld;
 out vec3 vNormal;
 out vec4 vColor;
 void main() {
     gl_Position = uMvp * vec4(aPosition, 1.0);
-    gl_PointSize = 3.0;
+    // Mild perspective attenuation: near points larger, far points smaller,
+    // so the cloud keeps its depth cue without lighting.
+    float w = max(gl_Position.w, 0.05);
+    gl_PointSize = clamp(uPointSize * 1.6 / w, 1.0, uPointSize * 3.0);
     vWorld = aPosition;
     vNormal = aNormal;
     vColor = aColor;
@@ -69,6 +76,7 @@ in vec4 vColor;
 uniform int uMode;
 uniform vec3 uCameraPos;
 uniform float uAlpha;
+uniform float uMinAlpha;
 out vec4 fragColor;
 
 vec3 jet(float t) {
@@ -102,6 +110,9 @@ void main() {
     // Mode 4 is the point-cloud view: the fused mesh vertices drawn as points,
     // keeping their measured colour. No lighting, so the cloud reads as data.
     if (uMode == 4) {
+        // Alpha carries the point class (contour 1.0, surface ~0.59), not
+        // transparency; uMinAlpha filters contour-only views.
+        if (vColor.a < uMinAlpha) discard;
         fragColor = vec4(vColor.rgb, 1.0);
         return;
     }
@@ -154,6 +165,10 @@ void GLRenderer::resetHandles() {
     meshVao_ = meshLineVao_ = meshVbo_ = meshEbo_ = meshLineEbo_ = 0;
     dynamicVao_ = dynamicVbo_ = dynamicEbo_ = 0;
     anchorVao_ = anchorVbo_ = 0;
+    cloudVao_ = cloudVbo_ = 0;
+    lineVao_ = lineVbo_ = 0;
+    uploadedCloudVersion_ = 0;
+    cloudCount_ = 0;
     uploadedMeshVersion_ = 0;
     uploadedLineVersion_ = 0;
     uploadedDynamicVersion_ = 0;
@@ -222,6 +237,8 @@ bool GLRenderer::init() {
     meshModeLoc_ = glGetUniformLocation(meshProgram_, "uMode");
     meshCamLoc_ = glGetUniformLocation(meshProgram_, "uCameraPos");
     meshAlphaLoc_ = glGetUniformLocation(meshProgram_, "uAlpha");
+    meshPointSizeLoc_ = glGetUniformLocation(meshProgram_, "uPointSize");
+    meshMinAlphaLoc_ = glGetUniformLocation(meshProgram_, "uMinAlpha");
     anchorMvpLoc_ = glGetUniformLocation(anchorProgram_, "uMvp");
     anchorColorLoc_ = glGetUniformLocation(anchorProgram_, "uColor");
 
@@ -290,6 +307,29 @@ bool GLRenderer::init() {
                           reinterpret_cast<void*>(offsetof(MeshVertex, r)));
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dynamicEbo_);
 
+    // Point map buffers.
+    glGenBuffers(1, &cloudVbo_);
+    glGenVertexArrays(1, &cloudVao_);
+    glBindVertexArray(cloudVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, cloudVbo_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, px)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, nx)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, r)));
+
+    // Line buffer (trajectory, grid, frustum).
+    glGenBuffers(1, &lineVbo_);
+    glGenVertexArrays(1, &lineVao_);
+    glBindVertexArray(lineVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+
     // Anchor diamond marker.
     const float s = 0.055f;
     const float yTop = 0.10f, yMid = 0.02f, yBottom = -0.07f;
@@ -344,6 +384,10 @@ void GLRenderer::shutdown() {
     if (dynamicEbo_) glDeleteBuffers(1, &dynamicEbo_);
     if (anchorVao_) glDeleteVertexArrays(1, &anchorVao_);
     if (anchorVbo_) glDeleteBuffers(1, &anchorVbo_);
+    if (cloudVao_) glDeleteVertexArrays(1, &cloudVao_);
+    if (cloudVbo_) glDeleteBuffers(1, &cloudVbo_);
+    if (lineVao_) glDeleteVertexArrays(1, &lineVao_);
+    if (lineVbo_) glDeleteBuffers(1, &lineVbo_);
     resetHandles();
 }
 
@@ -433,6 +477,8 @@ void GLRenderer::drawMesh(const std::shared_ptr<const MeshData>& mesh, int mode,
     glUniform1i(meshModeLoc_, mode);
     glUniform1f(meshAlphaLoc_, mode == 0 ? kOverlayAlpha : 1.0f);
     glUniform3f(meshCamLoc_, cameraPos[0], cameraPos[1], cameraPos[2]);
+    glUniform1f(meshPointSizeLoc_, 3.0f);
+    glUniform1f(meshMinAlphaLoc_, 0.0f);
 
     if (mode == 1) {
         ensureLineIndices(*mesh);
@@ -514,14 +560,128 @@ void GLRenderer::render(const float* view, const float* projection, int cameraTe
     cameraPos[1] = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
     cameraPos[2] = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
 
-    drawMesh(mesh, mode, vp.m, cameraPos);
-    drawDynamicMesh(dynamicMesh, vp.m, cameraPos);
+    // Mode 7: camera image only, no reconstruction overlay.
+    if (mode != 7) {
+        drawMesh(mesh, mode, vp.m, cameraPos);
+        drawDynamicMesh(dynamicMesh, vp.m, cameraPos);
+    }
     // Anchor markers are UI, not geometry: depth-testing them buries the ring
     // inside the fused surface the anchor was placed on, so the user sees
     // nothing where the anchor actually is.
     glDisable(GL_DEPTH_TEST);
     drawAnchors(vp.m, anchorPositions, anchorCount);
     glEnable(GL_DEPTH_TEST);
+
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+void GLRenderer::drawCloud(const std::shared_ptr<const MeshData>& cloud, const float* mvp,
+                           const float* cameraPos, float pointSize, bool edgesOnly) {
+    if (!cloud || cloud->vertices.empty() || !meshProgram_) return;
+    if (uploadedCloudVersion_ != cloud->version) {
+        glBindBuffer(GL_ARRAY_BUFFER, cloudVbo_);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(cloud->vertices.size() * sizeof(MeshVertex)),
+                     cloud->vertices.data(), GL_DYNAMIC_DRAW);
+        cloudCount_ = static_cast<GLsizei>(cloud->vertices.size());
+        uploadedCloudVersion_ = cloud->version;
+    }
+    glUseProgram(meshProgram_);
+    glUniformMatrix4fv(meshMvpLoc_, 1, GL_FALSE, mvp);
+    glUniform1i(meshModeLoc_, 4);
+    glUniform1f(meshAlphaLoc_, 1.0f);
+    glUniform3f(meshCamLoc_, cameraPos[0], cameraPos[1], cameraPos[2]);
+    glUniform1f(meshPointSizeLoc_, pointSize);
+    glUniform1f(meshMinAlphaLoc_, edgesOnly ? 0.9f : 0.0f);
+    glBindVertexArray(cloudVao_);
+    glDrawArrays(GL_POINTS, 0, cloudCount_);
+    glBindVertexArray(0);
+}
+
+void GLRenderer::drawLines(const float* mvp, const std::vector<float>& xyz, GLenum primitive,
+                           float r, float g, float b, float a) {
+    if (!anchorProgram_ || xyz.size() < 6) return;
+    glUseProgram(anchorProgram_);
+    glUniformMatrix4fv(anchorMvpLoc_, 1, GL_FALSE, mvp);
+    glUniform4f(anchorColorLoc_, r, g, b, a);
+    glBindVertexArray(lineVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(xyz.size() * sizeof(float)),
+                 xyz.data(), GL_STREAM_DRAW);
+    glDrawArrays(primitive, 0, static_cast<GLsizei>(xyz.size() / 3));
+    glBindVertexArray(0);
+}
+
+void GLRenderer::renderWorld(const float* view, const float* projection, int width,
+                             int height, int flags, float pointSize,
+                             const std::shared_ptr<const MeshData>& mesh,
+                             const std::shared_ptr<const MeshData>& cloud,
+                             const std::shared_ptr<const std::vector<float>>& trajectory,
+                             const float* cameraPose, const float* bounds) {
+    if (!initialized_ && !init()) return;
+    glViewport(0, 0, width, height);
+    glClearColor(0.02f, 0.03f, 0.05f, 1.f);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDisable(GL_BLEND);
+
+    const Mat4 vp = projectionTimesView(view, projection);
+    float cameraPos[3];
+    cameraPos[0] = -(view[0] * view[12] + view[1] * view[13] + view[2] * view[14]);
+    cameraPos[1] = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
+    cameraPos[2] = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
+
+    // Reference grid on the lowest measured surface (usually the floor), 0.5 m
+    // spacing, so scale and orientation read at a glance.
+    if ((flags & kWorldGrid) && bounds) {
+        const float y = bounds[1];
+        const float cx = std::floor((bounds[0] + bounds[3]) * 0.5f);
+        const float cz = std::floor((bounds[2] + bounds[5]) * 0.5f);
+        const float ext = std::max(2.f, std::ceil(std::max(bounds[3] - bounds[0],
+                                                           bounds[5] - bounds[2]) * 0.5f + 1.f));
+        std::vector<float> grid;
+        for (float s = -ext; s <= ext + 1e-3f; s += 0.5f) {
+            grid.insert(grid.end(), {cx + s, y, cz - ext, cx + s, y, cz + ext});
+            grid.insert(grid.end(), {cx - ext, y, cz + s, cx + ext, y, cz + s});
+        }
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        drawLines(vp.m, grid, GL_LINES, 0.35f, 0.45f, 0.55f, 0.35f);
+        glDisable(GL_BLEND);
+    }
+
+    if (flags & kWorldMesh) drawMesh(mesh, 5, vp.m, cameraPos);
+    if (flags & kWorldPoints) {
+        drawCloud(cloud, vp.m, cameraPos, pointSize, (flags & kWorldEdgesOnly) != 0);
+    }
+    if ((flags & kWorldTrajectory) && trajectory && trajectory->size() >= 6) {
+        drawLines(vp.m, *trajectory, GL_LINE_STRIP, 1.0f, 0.72f, 0.05f, 1.0f);
+    }
+    if ((flags & kWorldFrustum) && cameraPose) {
+        // Small camera pyramid: apex at the camera, looking down -Z.
+        const float* P = cameraPose;
+        auto tf = [&](float x, float y, float z, std::vector<float>& out) {
+            out.push_back(P[0] * x + P[4] * y + P[8] * z + P[12]);
+            out.push_back(P[1] * x + P[5] * y + P[9] * z + P[13]);
+            out.push_back(P[2] * x + P[6] * y + P[10] * z + P[14]);
+        };
+        const float d = 0.12f, w = 0.08f, h = 0.06f;
+        const float corners[4][3] = {{-w, -h, -d}, {w, -h, -d}, {w, h, -d}, {-w, h, -d}};
+        std::vector<float> lines;
+        for (int i = 0; i < 4; ++i) {
+            tf(0.f, 0.f, 0.f, lines);
+            tf(corners[i][0], corners[i][1], corners[i][2], lines);
+            tf(corners[i][0], corners[i][1], corners[i][2], lines);
+            const int j = (i + 1) % 4;
+            tf(corners[j][0], corners[j][1], corners[j][2], lines);
+        }
+        glDisable(GL_DEPTH_TEST);
+        drawLines(vp.m, lines, GL_LINES, 0.1f, 0.92f, 1.0f, 1.0f);
+        glEnable(GL_DEPTH_TEST);
+    }
 
     glBindVertexArray(0);
     glUseProgram(0);

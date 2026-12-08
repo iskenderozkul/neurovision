@@ -3,8 +3,15 @@
 param(
     [switch]$SkipSelfTest,
     [string]$AndroidSdk = "$env:LOCALAPPDATA\Android\Sdk",
-    [string]$JavaHome = "C:\Program Files\Android\Android Studio\jbr"
+    [string]$JavaHome = ""
 )
+
+if (-not $JavaHome) {
+    $candidates = @("C:\Program Files\Android\Android Studio\jbr") +
+        (Get-ChildItem "C:\Program Files\Microsoft" -Directory -Filter "jdk-17*" -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+    $JavaHome = $candidates | Where-Object { Test-Path (Join-Path $_ "bin\java.exe") } | Select-Object -First 1
+}
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -29,9 +36,16 @@ if (-not $SkipSelfTest) {
             -static-libstdc++ -I app\src\main\cpp `
             -o build\host\selftest_x86_64 `
             tools\selftest_main.cpp app\src\main\cpp\core\perception_selftest.cpp `
-            app\src\main\cpp\event\event_engine.cpp app\src\main\cpp\motion\motion_engine.cpp
+            app\src\main\cpp\event\event_engine.cpp app\src\main\cpp\motion\motion_engine.cpp `
+            app\src\main\cpp\pointmap\point_map.cpp
         if (($adb) -and (Test-Path $adb)) {
-            $devices = (& $adb devices) -join "`n"
+            # adb prints "daemon starting" on stderr; with ErrorActionPreference
+            # Stop that would abort the script in Windows PowerShell 5.1.
+            # A blocked adb daemon must not hang the build: give it 20 s.
+            $devices = ""
+            $job = Start-Job -ScriptBlock { param($a) cmd /c "`"$a`" devices 2>nul" } -ArgumentList $adb
+            if (Wait-Job $job -Timeout 20) { $devices = (Receive-Job $job) -join "`n" }
+            Remove-Job $job -Force
             if ($devices -match "emulator-|device$") {
                 try { & $adb push build\host\selftest_x86_64 /data/local/tmp/selftest_x86_64 2>$null | Out-Null } catch { }
                 try { & $adb shell chmod 755 /data/local/tmp/selftest_x86_64 2>$null } catch { }

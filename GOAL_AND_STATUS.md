@@ -109,6 +109,22 @@ English goal: **phone motion → real-time metric 3D environment model**; softwa
 
 ---
 
+## 5b. 0.2.0 güncellemesi (2026-12-08)
+
+Yapıldı (derleme ile doğrulandı, **telefonda ölçülmedi**):
+- [x] Event cloud → **kalıcı, birikimli nokta haritası** (`pointmap/point_map.{h,cpp}`), ≥2 kare gözlem kuralı, flyer reddi, relokalizasyon sıfırlama, kontur (event) etiketi.
+- [x] **Camera trajectory** 3D çizimi + anlık kamera piramidi + zemin ızgarası.
+- [x] 3D ekranda gerçek TSDF mesh'i (önceden yalnızca seyrek event noktaları çiziliyordu); mesh/bulut GL tampon çakışması giderildi.
+- [x] Event/akış/nokta haritası ayrı iş parçacığında (Tango füzyonu onları aç bırakmıyor).
+- [x] Oturum kaydet (mesh+bulut+yörünge) ve **kayıtlı modeli uygulamada yeniden açma** (Aşama 7'nin bir kısmı).
+- [x] `exportMesh` ANR riski: tüm dışa aktarma `Dispatchers.IO` üzerinde.
+- [x] Tanı ekranı canlı ölçümler; `versionCode 2 / 0.2.0`.
+
+Hâlâ açık:
+- [ ] Gerçek telefonda performans ve nokta haritası hizalama ölçümü (`pmap_*`, `perc_fps` log alanları eklendi).
+- [ ] Kalıcı harita: ARCore oturumu yeniden açıldığında koordinat çerçevesi değişir; kayıtlı model ayrı görüntülenir, canlı taramayla birleştirilmez.
+- [ ] Aşama 6 yüzey kümeleri / TFLite arayüzü.
+
 ## 6. Honest non-claims
 
 No fabricated data; no semantic; no physical event camera; no event rate > camera FPS; no absolute metric; no ARCore-not-provided; no stable release. **Event cloud is measured + approximate; not proof of contour perfection.**

@@ -20,6 +20,7 @@
 #include "motion/motion_engine.h"
 #include "mvs/refine.h"
 #include "mvs/stereo.h"
+#include "pointmap/point_map.h"
 #include "tango/tango_recon.h"
 #include "tsdf/integrator.h"
 #include "tsdf/voxel_hash.h"
@@ -57,10 +58,14 @@ public:
     // volume and published as their own short-lived mesh, so they are visible
     // without smearing the room around them.
     std::shared_ptr<const MeshData> dynamicMesh() const;
-    // Measured event cloud: event-active pixels with valid measured depth,
-    // unprojected into ARCore world space. No image needed; points only.
-    // (Approximate event->depth alignment; not a semantic or metric invention.)
-    std::shared_ptr<const MeshData> eventCloudMesh() const;
+    // Persistent measured point map (accumulated, world-anchored). Contour
+    // points (software-DVS events on measured depth) carry alpha 255, plain
+    // surface points alpha 150. Points only; nothing is interpolated.
+    std::shared_ptr<const MeshData> eventCloudMesh() const { return pointMap_.snapshot(); }
+    const PointMap& pointMap() const { return pointMap_; }
+    // Frames per second handled by the perception thread (events, flow and
+    // point map), independent of how long TSDF fusion takes.
+    float perceptionFps() const { return perceptionFps_.load(); }
     // Re-meshes every block on the worker thread first, so the file reflects
     // all observations in one state rather than the incremental edit history.
     bool exportMesh(const std::string& path, const std::string& format);
@@ -98,6 +103,10 @@ public:
 
 private:
     void workerLoop();
+    // Events, optical flow, trajectory and the point map run here, on their
+    // own thread: a 100 ms Tango integration no longer starves them, so the
+    // event stream runs at camera rate instead of fusion rate.
+    void perceptionLoop();
     bool processFrame(const FrameInput& frame);
     // Dense path: every frame with an ARCore depth map is fused by the Tango
     // 3DR core. Returns false when the frame was skipped (stale depth,
@@ -148,7 +157,6 @@ private:
     // Builds the transient mesh for the pixels masked as moving.
     void buildDynamicMesh(const FrameInput& frame, const DepthResult& depth,
                           const std::vector<uint8_t>& mask);
-    void buildEventCloud(const FrameInput& frame);
     void buildKeyframe(const FrameInput& frame, Keyframe& kf) const;
     void queueDirty(const std::vector<VoxelBlock*>& blocks);
     // Re-triangulates every queued block in one go and publishes the snapshot.
@@ -316,7 +324,19 @@ private:
     bool resetRequested_ = false;
     bool remeshRequested_ = false;
     bool remeshDone_ = false;
-    FrameInput pending_;
+    // One immutable frame is shared by the reconstruction and perception
+    // workers; nothing is copied twice.
+    std::shared_ptr<const FrameInput> pending_;
+
+    std::thread perceptionWorker_;
+    std::mutex perceptionMutex_;
+    std::condition_variable perceptionCv_;
+    std::shared_ptr<const FrameInput> perceptionPending_;
+    bool perceptionRunning_ = true;
+    bool perceptionResetRequested_ = false;
+    std::atomic<float> perceptionFps_{0.f};
+    PointMap pointMap_;
+    std::vector<int8_t> eventScratch_;
 
     std::atomic<bool> scanning_{false};
     std::atomic<float> processMs_{0.f};
@@ -345,11 +365,6 @@ private:
     nv::EventEngine events_;
     nv::MotionEngine motion_;
     uint32_t perceptionFrame_ = 0;
-
-    // Measured event cloud snapshot (rendered as points, not a mesh).
-    mutable std::mutex eventCloudMutex_;
-    std::shared_ptr<MeshData> eventCloudSnapshot_ = std::make_shared<MeshData>();
-    uint32_t eventCloudVersion_ = 1;
 
     std::mutex diagMutex_;
     std::deque<std::string> diagLines_;

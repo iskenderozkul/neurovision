@@ -20,6 +20,8 @@ add_library(recon SHARED
         tango/tango_recon.cpp
         gl/renderer.cpp
         io/exporter.cpp
+        io/model_loader.cpp
+        pointmap/point_map.cpp
         jni/native_bridge.cpp)
 
 target_include_directories(recon PRIVATE

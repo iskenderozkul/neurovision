@@ -387,72 +387,318 @@ fun MotionTracksOverlay(
     }
 }
 
-/** Free-orbit controls for the 3D world screen, drawn over the GL surface. */@Composable
-fun WorldOverlay(
+private fun compact(n: Int): String = when {
+    n >= 1_000_000 -> "${f1(n / 1_000_000f)}M"
+    n >= 1_000 -> "${f1(n / 1_000f)}k"
+    else -> n.toString()
+}
+
+/**
+ * Slim status line over the live camera: tracking, depth source and how much
+ * of the world has been measured so far, plus one guidance sentence when the
+ * scan cannot progress. Everything shown is a live measurement.
+ */
+@Composable
+fun LiveStatusOverlay(
     metrics: ReconMetrics,
-    onResetView: () -> Unit,
+    overlayLabel: String,
+    onCycleOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(shape = RoundedCornerShape(14.dp), color = DarkSurface.copy(alpha = 0.82f)) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (metrics.tracking) EmeraldSuccess else RoseError)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (metrics.tracking) "Takip" else "Takip yok",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = metrics.depthSourceLabel,
+                        color = when (metrics.depthSource) {
+                            1 -> EmeraldSuccess
+                            2 -> AmberAccent
+                            else -> TextSecondary
+                        },
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${compact(metrics.world.visiblePoints)} nokta · " +
+                            "${compact(metrics.triangles)} üçgen",
+                        color = CyanAccent,
+                        fontSize = 11.sp
+                    )
+                    if (!metrics.scanning) {
+                        Spacer(Modifier.width(8.dp))
+                        Text("DURAKLATILDI", color = AmberAccent, fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Chip("Görünüm: $overlayLabel", CyanAccent, onCycleOverlay)
+        }
+
+        val hint = when {
+            !metrics.tracking ->
+                "Takip aranıyor: telefonu yavaşça sağa-sola hareket ettirin, " +
+                    "dokulu ve iyi aydınlatılmış yüzeylere doğrultun."
+            metrics.depthSource == 0 && !metrics.depthApiSupported && metrics.keyframes < 2 ->
+                "Bu cihazda ARCore Depth yok: MVS yedeği için telefonu birkaç adım " +
+                    "kaydırarak farklı açılardan bakın."
+            metrics.depthSource == 0 ->
+                "Derinlik bekleniyor: 0.3–4 m mesafedeki yüzeylere doğrultun."
+            metrics.depthValidShare in 0.001f..0.08f ->
+                "Derinlik çok seyrek: daha yakına gelin veya ışığı artırın."
+            !metrics.scanning -> "Tarama duraklatıldı; yeşil düğmeyle devam edin."
+            metrics.world.mapFull -> "Nokta haritası doldu (bellek sınırı); dışa aktarıp sıfırlayın."
+            else -> null
+        }
+        if (hint != null) {
+            Surface(shape = RoundedCornerShape(12.dp), color = DarkSurface.copy(alpha = 0.82f)) {
+                Text(
+                    text = hint,
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
+    }
+}
+
+/** Free-orbit controls for the 3D world screen, drawn over the GL surface. */
+@Composable
+fun WorldOverlay(
+    metrics: ReconMetrics,
+    layers: Int,
+    pointSize: Float,
+    onToggleLayer: (Int) -> Unit,
+    onPointSize: (Float) -> Unit,
+    onResetView: () -> Unit,
+    onCloseLoaded: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val world = metrics.world
+    Column(
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
                 Text(
-                    text = "3D WORLD",
+                    text = if (world.viewingLoaded) "KAYITLI MODEL" else "3D DÜNYA",
                     color = TextPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Sürükle: döndür · Pinch: yakınlaştır",
+                    text = "1 parmak: döndür · 2 parmak: kaydır/yakınlaştır",
                     color = TextSecondary,
-                    fontSize = 11.sp
+                    fontSize = 10.sp
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Chip("Sıfırla", TextSecondary, onResetView)
-            }
+            Chip("Görünümü sıfırla", TextSecondary, onResetView)
         }
 
-        // Geometry counts are not shown; they are written to the session log.
+        if (world.viewingLoaded) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(shape = RoundedCornerShape(12.dp), color = DarkSurface.copy(alpha = 0.85f)) {
+                    Text(
+                        text = "${compact(world.loadedVertices)} köşe · " +
+                            "${compact(world.loadedTriangles)} üçgen",
+                        color = CyanAccent,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                Chip("Canlı taramaya dön", AmberAccent, onCloseLoaded)
+            }
+            return@Column
+        }
 
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToggleChip("Mesh", layers and com.neurovision.recon.WorldLayers.MESH != 0) {
+                onToggleLayer(com.neurovision.recon.WorldLayers.MESH)
+            }
+            ToggleChip("Nokta", layers and com.neurovision.recon.WorldLayers.POINTS != 0) {
+                onToggleLayer(com.neurovision.recon.WorldLayers.POINTS)
+            }
+            ToggleChip("Kontur", layers and com.neurovision.recon.WorldLayers.EDGES_ONLY != 0) {
+                onToggleLayer(com.neurovision.recon.WorldLayers.EDGES_ONLY)
+            }
+            ToggleChip("Yörünge", layers and com.neurovision.recon.WorldLayers.TRAJECTORY != 0) {
+                onToggleLayer(com.neurovision.recon.WorldLayers.TRAJECTORY)
+            }
+            ToggleChip("Izgara", layers and com.neurovision.recon.WorldLayers.GRID != 0) {
+                onToggleLayer(com.neurovision.recon.WorldLayers.GRID)
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Chip("Nokta −", TextSecondary) { onPointSize((pointSize - 1f).coerceAtLeast(1f)) }
+            Text("${pointSize.toInt()} px", color = TextSecondary, fontSize = 11.sp)
+            Chip("Nokta +", TextSecondary) { onPointSize((pointSize + 1f).coerceAtMost(10f)) }
+            Spacer(Modifier.width(6.dp))
+            Surface(shape = RoundedCornerShape(12.dp), color = DarkSurface.copy(alpha = 0.85f)) {
+                Text(
+                    text = "${compact(world.visiblePoints)} nokta " +
+                        "(${compact(world.contourPoints)} kontur) · " +
+                        "${compact(metrics.triangles)} üçgen · yol ${f1(world.trajectoryLengthM)} m",
+                    color = CyanAccent,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+            }
+        }
+        if (world.visiblePoints == 0 && metrics.triangles == 0) {
+            Surface(shape = RoundedCornerShape(12.dp), color = DarkSurface.copy(alpha = 0.85f)) {
+                Text(
+                    text = "Henüz ölçülmüş geometri yok. Canlı ekranda telefonu yavaşça " +
+                        "gezdirin; bir yüzey en az iki karede ölçülünce burada belirir.",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
     }
 }
 
 /** Technical diagnostics: every row is a measured counter, not a guess. */
 @Composable
-fun DiagnosticsPanel(metrics: ReconMetrics, modifier: Modifier = Modifier) {
+fun DiagnosticsPanel(
+    metrics: ReconMetrics,
+    selfTestSummary: String?,
+    modifier: Modifier = Modifier
+) {
+    val neuro = metrics.neuro
+    val world = metrics.world
+    val runtime = Runtime.getRuntime()
+    val javaMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
+    val nativeMb = android.os.Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(DarkBackground)
             .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
         Text(
-            text = "DIAGNOSTICS",
+            text = "TANILAMA",
             color = TextPrimary,
             fontSize = 18.sp,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Tüm ölçümler oturum loguna (scan_*.txt) yazılır; ekranda sayı gösterilmez.",
+            text = "Canlı ölçümler. Aynı değerler oturum loguna (scan_*.txt) da yazılır.",
             color = TextSecondary,
             fontSize = 11.sp
         )
+
+        DiagSection("Takip ve derinlik")
+        DiagRow("ARCore takip", if (metrics.tracking) "TAKİP" else "KAYIP",
+            if (metrics.tracking) EmeraldSuccess else RoseError)
+        DiagRow("Derinlik kaynağı", metrics.depthSourceLabel)
+        DiagRow("Depth API destekli", if (metrics.depthApiSupported) "evet" else "hayır")
+        DiagRow("Geçerli derinlik", pct(metrics.depthValidShare))
+        DiagRow("Tarama", if (metrics.scanning) "aktif" else "duraklatıldı")
+
+        DiagSection("Yeniden yapılandırma (TSDF)")
+        DiagRow("Füzyon kare hızı", "${f1(metrics.fps)} fps")
+        DiagRow("Füzyon süresi", "${f1(metrics.processMs)} ms")
+        DiagRow("Aşama", phaseName(metrics.phase))
+        DiagRow("İşlenen kare", metrics.framesProcessed.toString())
+        DiagRow("Füzyona giren kare", metrics.keyframes.toString())
+        DiagRow("Üçgen / köşe", "${compact(metrics.triangles)} / ${compact(metrics.vertices)}")
+        DiagRow("Blok / segment", metrics.blocks.toString())
+
+        DiagSection("Nokta haritası ve yörünge")
+        DiagRow("Görünür nokta", compact(world.visiblePoints))
+        DiagRow("Kontur noktası", compact(world.contourPoints))
+        DiagRow("Hücre (≥1 gözlem)", compact(world.cells),
+            if (world.mapFull) AmberAccent else TextPrimary)
+        DiagRow("Haritaya giren kare", world.framesIntegrated.toString())
+        DiagRow("Harita entegrasyon", "${f1(world.integrateMs)} ms")
+        DiagRow("Yörünge", "${world.trajectoryPoints} poz · ${f1(world.trajectoryLengthM)} m")
+
+        DiagSection("Algı (event + akış)")
+        DiagRow("Algı iş parçacığı", "${f1(world.perceptionFps)} fps")
+        DiagRow("Event hızı", "${compact(neuro.eventRate.toInt())} ev/s")
+        DiagRow("Event +/−", "${neuro.posCount} / ${neuro.negCount}")
+        DiagRow("Event süresi", "${f1(neuro.eventProcessMs)} ms")
+        DiagRow("Optik akış", "${neuro.directionLabel} · ${f1(neuro.flowSpeedPxPerS)} px/s")
+        DiagRow("İzlenen özellik", "${neuro.featureCount} (${pct(neuro.trackedShare)})")
+        DiagRow("Akış süresi", "${f1(neuro.motionProcessMs)} ms")
+
+        DiagSection("Bellek")
+        DiagRow("Java heap", "$javaMb MB")
+        DiagRow("Native heap", "$nativeMb MB")
+
+        if (selfTestSummary != null) {
+            DiagSection("Öz-test")
+            Text(selfTestSummary, color = TextSecondary, fontSize = 11.sp)
+        }
+
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "Event'ler yazılımsaldır ve kamera FPS'ini aşamaz. " +
-                "Derinlik ARCore Depth API veya cihaz içi MVS'ten gelir; " +
-                "görülmeyen yüzeyler bilinmiyormuş gibi işaretlenmez. " +
-                "Ölçek, ARCore metrik takibiyle sağlanır.",
+            text = "Event'ler yazılımsaldır ve kamera FPS'ini aşamaz. Derinlik ARCore Depth " +
+                "API veya cihaz içi MVS'ten gelir; görülmeyen yüzeyler uydurulmaz. Ölçek " +
+                "ARCore metrik takibiyle sağlanır; MVS yedeğinde ölçek sınırlıdır.",
             color = TextSecondary,
             fontSize = 10.sp
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun ToggleChip(label: String, active: Boolean, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (active) CyanAccent.copy(alpha = 0.25f) else DarkSurface.copy(alpha = 0.85f),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = if (active) CyanAccent else TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
         )
     }
 }

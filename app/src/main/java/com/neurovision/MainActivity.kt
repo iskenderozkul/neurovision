@@ -51,10 +51,13 @@ class MainActivity : ComponentActivity() {
 
     private var cameraGranted by mutableStateOf(false)
     private var arReady by mutableStateOf(false)
-    private var statusMessage by mutableStateOf("Preparing the AR scannerâ€¦")
+    private var statusMessage by mutableStateOf("AR tarayıcı hazırlanıyor…")
 
     /** Set when the previous run died without writing its clean end marker. */
     private var crashedSession by mutableStateOf<File?>(null)
+
+    /** First line of each native self-test report, shown on the Tanı screen. */
+    private var selfTestSummary by mutableStateOf<String?>(null)
 
     private lateinit var sessionLog: ScanLog
 
@@ -113,7 +116,7 @@ class MainActivity : ComponentActivity() {
                                 requestCameraPermission()
                             }
                         )
-                        arReady -> ReconScreen(sessionLog)
+                        arReady -> ReconScreen(sessionLog, selfTestSummary)
                         else -> StartupScreen(
                             message = statusMessage,
                             onRequestPermission = { requestCameraPermission() }
@@ -149,6 +152,14 @@ class MainActivity : ComponentActivity() {
             val perceptionFile =
                 runCatching { sessionLog.writeReport("selftest_perception", perception) }.getOrNull()
             runOnUiThread {
+                selfTestSummary = listOf(report, perception)
+                    .mapNotNull { text ->
+                        text.lineSequence().firstOrNull { line ->
+                            line.contains("selftest") || line.contains("pass") ||
+                                line.contains("fail")
+                        } ?: text.lineSequence().firstOrNull()
+                    }
+                    .joinToString("\n")
                 if (this::sessionLog.isInitialized) {
                     sessionLog.logBlock(report)
                     sessionLog.log("selftest_report=${file?.name ?: "unwritten"}")
@@ -254,7 +265,7 @@ class MainActivity : ComponentActivity() {
                 }
                 ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
                     sessionLog.log("stage=arcore_install_requested status=$status")
-                    statusMessage = "Installing Google Play Services for ARâ€¦"
+                    statusMessage = "Google Play Services for AR kuruluyor…"
                 }
             }
         } catch (e: UnavailableDeviceNotCompatibleException) {

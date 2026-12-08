@@ -12,7 +12,11 @@
 #include "core/perception_selftest.h"
 #include "event/event_engine.h"
 #include "gl/renderer.h"
+#include "io/model_loader.h"
 #include "motion/motion_engine.h"
+
+#include <mutex>
+#include <string>
 
 #define LOG_TAG "ReconNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -29,9 +33,32 @@ struct NativeContext {
     // Cached world bounds of the published mesh, refreshed only when the mesh
     // version changes. The orbit camera reads them every render frame.
     uint32_t boundsVersion = 0;
+    float meshBounds[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    bool hasMeshBounds = false;
     float bounds[6] = {-1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
     bool hasBounds = false;
+
+    // Model reopened from disk for the in-app viewer (UI thread writes, GL
+    // thread reads).
+    std::mutex loadedMutex;
+    std::shared_ptr<const recon::MeshData> loaded;
+    float loadedBounds[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    bool viewingLoaded = false;
 };
+
+constexpr int kWorldViewLoaded = 64;
+
+bool vertexBounds(const recon::MeshData& mesh, float out[6]) {
+    if (mesh.vertices.empty()) return false;
+    float mn[3] = {1e30f, 1e30f, 1e30f};
+    float mx[3] = {-1e30f, -1e30f, -1e30f};
+    for (const auto& v : mesh.vertices) {
+        mn[0] = std::min(mn[0], v.px); mn[1] = std::min(mn[1], v.py); mn[2] = std::min(mn[2], v.pz);
+        mx[0] = std::max(mx[0], v.px); mx[1] = std::max(mx[1], v.py); mx[2] = std::max(mx[2], v.pz);
+    }
+    for (int i = 0; i < 3; ++i) { out[i] = mn[i]; out[i + 3] = mx[i]; }
+    return true;
+}
 
 inline NativeContext* ctx(jlong handle) {
     return reinterpret_cast<NativeContext*>(handle);
@@ -63,25 +90,41 @@ recon::Mat4 perspective(float fovyRad, float aspect, float nearZ, float farZ) {
     return m;
 }
 
+// World bounds for the orbit camera: the loaded model while it is viewed,
+// otherwise the union of the TSDF mesh and the accumulated point map.
 void updateBounds(NativeContext* c) {
+    {
+        std::lock_guard<std::mutex> lock(c->loadedMutex);
+        if (c->viewingLoaded && c->loaded) {
+            std::memcpy(c->bounds, c->loadedBounds, sizeof(c->bounds));
+            c->hasBounds = true;
+            return;
+        }
+    }
     auto mesh = c->engine->mesh();
-    // If the heavy mesh has no geometry yet, orbit the measured event cloud
-    // instead; event cloud is what the 3D world renders first.
-    if (!mesh || mesh->vertices.empty()) mesh = c->engine->eventCloudMesh();
-    if (!mesh || mesh->vertices.empty()) {
+    if (mesh && !mesh->vertices.empty()) {
+        if (!c->hasMeshBounds || c->boundsVersion != mesh->version) {
+            c->hasMeshBounds = vertexBounds(*mesh, c->meshBounds);
+            c->boundsVersion = mesh->version;
+        }
+    } else {
+        c->hasMeshBounds = false;
+    }
+    float cloud[6];
+    const bool hasCloud = c->engine->pointMap().bounds(cloud);
+    if (c->hasMeshBounds && hasCloud) {
+        for (int i = 0; i < 3; ++i) {
+            c->bounds[i] = std::min(c->meshBounds[i], cloud[i]);
+            c->bounds[i + 3] = std::max(c->meshBounds[i + 3], cloud[i + 3]);
+        }
+    } else if (c->hasMeshBounds) {
+        std::memcpy(c->bounds, c->meshBounds, sizeof(c->bounds));
+    } else if (hasCloud) {
+        std::memcpy(c->bounds, cloud, sizeof(c->bounds));
+    } else {
         c->hasBounds = false;
         return;
     }
-    if (c->hasBounds && c->boundsVersion == mesh->version) return;
-    float mnx = 1e30f, mny = 1e30f, mnz = 1e30f;
-    float mxx = -1e30f, mxy = -1e30f, mxz = -1e30f;
-    for (const auto& v : mesh->vertices) {
-        mnx = std::min(mnx, v.px); mny = std::min(mny, v.py); mnz = std::min(mnz, v.pz);
-        mxx = std::max(mxx, v.px); mxy = std::max(mxy, v.py); mxz = std::max(mxz, v.pz);
-    }
-    c->bounds[0] = mnx; c->bounds[1] = mny; c->bounds[2] = mnz;
-    c->bounds[3] = mxx; c->bounds[4] = mxy; c->bounds[5] = mxz;
-    c->boundsVersion = mesh->version;
     c->hasBounds = true;
 }
 
@@ -312,18 +355,12 @@ jboolean nativeRender(JNIEnv* env, jobject, jlong handle, jint cameraTexture,
     }
 
     if (view && proj && bgUv) {
-        // mode 6 = measured event cloud (point cloud, no triangles). Rendered
-        // as GL_POINTS using mode 4; dynamic moving mesh is suppressed.
-        int renderMode = mode;
-        std::shared_ptr<const recon::MeshData> mesh = c->engine->mesh();
-        std::shared_ptr<const recon::MeshData> dynamic = c->engine->dynamicMesh();
-        if (mode == 6) {
-            mesh = c->engine->eventCloudMesh();
-            dynamic = nullptr;
-            renderMode = 4;
-        }
+        // Live AR view: 0 overlay, 1 wire, 2 normals, 3 depth heat, 7 camera
+        // only. The 3D world screen uses renderWorld instead.
+        const int renderMode = (mode >= 0 && mode <= 7) ? mode : 0;
         c->renderer.render(view, proj, cameraTexture, bgUv, width, height, renderMode,
-                           anchors, anchorCount, mesh, dynamic);
+                           anchors, anchorCount, c->engine->mesh(),
+                           c->engine->dynamicMesh());
     }
 
     if (anchors) env->ReleaseFloatArrayElements(anchorArr, anchors, JNI_ABORT);
@@ -506,8 +543,8 @@ jboolean nativeMeshBounds(JNIEnv* env, jobject, jlong handle, jfloatArray outArr
 }
 
 jboolean nativeOrbitView(JNIEnv* env, jobject, jlong handle, jfloat yaw, jfloat pitch,
-                         jfloat zoom, jfloat aspect, jfloatArray viewArr,
-                         jfloatArray projArr) {
+                         jfloat zoom, jfloat panX, jfloat panY, jfloat aspect,
+                         jfloatArray viewArr, jfloatArray projArr) {
     auto* c = ctx(handle);
     if (!c || !viewArr || !projArr ||
         env->GetArrayLength(viewArr) < 16 || env->GetArrayLength(projArr) < 16) {
@@ -530,16 +567,150 @@ jboolean nativeOrbitView(JNIEnv* env, jobject, jlong handle, jfloat yaw, jfloat 
     const float z = recon::clampf(zoom, 0.3f, 5.f);
     const float distance = (radius * 2.6f + 0.35f) / z;
     const float p = recon::clampf(pitch, -1.45f, 1.45f);
+    const recon::Vec3 up{0.f, 1.f, 0.f};
+    // Two-finger pan: screen-space drag (fractions of the viewport height)
+    // moves the orbit centre along the camera's right/up axes, scaled by the
+    // viewing distance so the content follows the fingers.
+    {
+        const recon::Vec3 dir{std::cos(p) * std::sin(yaw), std::sin(p),
+                              std::cos(p) * std::cos(yaw)};
+        const recon::Vec3 right = recon::cross(up, dir).normalized();
+        const recon::Vec3 camUp = recon::cross(dir, right).normalized();
+        const float k = distance * 0.83f;  // tan(fov/2) * 2 for a 45 deg fov
+        center = center - right * (panX * k) + camUp * (panY * k);
+    }
     const recon::Vec3 eye{center.x + distance * std::cos(p) * std::sin(yaw),
                           center.y + distance * std::sin(p),
                           center.z + distance * std::cos(p) * std::cos(yaw)};
-    const recon::Vec3 up{0.f, 1.f, 0.f};
     const recon::Mat4 view = lookAt(eye, center, up);
     const recon::Mat4 proj = perspective(0.785398f, aspect,
                                          std::max(0.02f, radius * 0.02f),
                                          distance + radius * 10.f + 5.f);
     env->SetFloatArrayRegion(viewArr, 0, 16, view.m);
     env->SetFloatArrayRegion(projArr, 0, 16, proj.m);
+    return JNI_TRUE;
+}
+
+jboolean nativeRenderWorld(JNIEnv* env, jobject, jlong handle, jfloatArray viewArr,
+                           jfloatArray projArr, jint width, jint height, jint flags,
+                           jfloat pointSize) {
+    auto* c = ctx(handle);
+    if (!c || !viewArr || !projArr || env->GetArrayLength(viewArr) < 16 ||
+        env->GetArrayLength(projArr) < 16) {
+        return JNI_FALSE;
+    }
+    jfloat view[16];
+    jfloat proj[16];
+    env->GetFloatArrayRegion(viewArr, 0, 16, view);
+    env->GetFloatArrayRegion(projArr, 0, 16, proj);
+
+    updateBounds(c);
+    const float* bounds = c->hasBounds ? c->bounds : nullptr;
+    std::shared_ptr<const recon::MeshData> loaded;
+    bool viewing = false;
+    {
+        std::lock_guard<std::mutex> lock(c->loadedMutex);
+        viewing = c->viewingLoaded && c->loaded && (flags & kWorldViewLoaded);
+        if (viewing) loaded = c->loaded;
+    }
+    const float size = recon::clampf(pointSize, 1.f, 12.f);
+    if (viewing) {
+        const bool isMesh = !loaded->indices.empty();
+        int f = GLRenderer::kWorldGrid & flags;
+        f |= isMesh ? GLRenderer::kWorldMesh : GLRenderer::kWorldPoints;
+        c->renderer.renderWorld(view, proj, width, height, f, size,
+                                isMesh ? loaded : nullptr, isMesh ? nullptr : loaded,
+                                nullptr, nullptr, bounds);
+        return JNI_TRUE;
+    }
+    float pose[16];
+    const bool hasPose = c->engine->pointMap().cameraPose(pose);
+    c->renderer.renderWorld(view, proj, width, height, flags, size, c->engine->mesh(),
+                            c->engine->eventCloudMesh(), c->engine->pointMap().trajectory(),
+                            hasPose ? pose : nullptr, bounds);
+    return JNI_TRUE;
+}
+
+// floats: [trajectory length m, point-map integrate ms, perception fps]
+// ints:   [visible points, cells, contour points, trajectory points,
+//          frames integrated, map full (0/1)]
+void nativeWorldStats(JNIEnv* env, jobject, jlong handle, jfloatArray floatsArr,
+                      jintArray intsArr) {
+    auto* c = ctx(handle);
+    if (!c) return;
+    const recon::PointMap::Stats s = c->engine->pointMap().stats();
+    if (floatsArr && env->GetArrayLength(floatsArr) >= 3) {
+        const jfloat f[3] = {s.trajectoryLengthM, s.integrateMs, c->engine->perceptionFps()};
+        env->SetFloatArrayRegion(floatsArr, 0, 3, f);
+    }
+    if (intsArr && env->GetArrayLength(intsArr) >= 6) {
+        const jint i[6] = {s.visiblePoints, s.cells, s.edgePoints, s.trajectoryPoints,
+                           s.framesIntegrated, s.full ? 1 : 0};
+        env->SetIntArrayRegion(intsArr, 0, 6, i);
+    }
+}
+
+std::string jstringToStd(JNIEnv* env, jstring s) {
+    if (!s) return std::string();
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    if (!chars) return std::string();
+    std::string out(chars);
+    env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+jboolean nativeExportPointCloud(JNIEnv* env, jobject, jlong handle, jstring path) {
+    auto* c = ctx(handle);
+    if (!c || !path) return JNI_FALSE;
+    return c->engine->pointMap().exportPly(jstringToStd(env, path)) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean nativeExportTrajectory(JNIEnv* env, jobject, jlong handle, jstring path) {
+    auto* c = ctx(handle);
+    if (!c || !path) return JNI_FALSE;
+    return c->engine->pointMap().exportTrajectoryCsv(jstringToStd(env, path)) ? JNI_TRUE
+                                                                               : JNI_FALSE;
+}
+
+// Returns "" on success, otherwise a short error. Runs the parse on the
+// calling (background) thread; only the pointer swap is locked.
+jstring nativeLoadModel(JNIEnv* env, jobject, jlong handle, jstring path) {
+    auto* c = ctx(handle);
+    if (!c || !path) return env->NewStringUTF("no engine");
+    auto mesh = std::make_shared<recon::MeshData>();
+    std::string error;
+    if (!recon::loadModel(jstringToStd(env, path), *mesh, error)) {
+        return env->NewStringUTF(error.empty() ? "load failed" : error.c_str());
+    }
+    mesh->version = 0x7F000000u + static_cast<uint32_t>(mesh->vertices.size() & 0xFFFFFF);
+    float b[6];
+    vertexBounds(*mesh, b);
+    {
+        std::lock_guard<std::mutex> lock(c->loadedMutex);
+        c->loaded = mesh;
+        std::memcpy(c->loadedBounds, b, sizeof(b));
+        c->viewingLoaded = true;
+    }
+    return env->NewStringUTF("");
+}
+
+void nativeCloseLoaded(JNIEnv*, jobject, jlong handle) {
+    auto* c = ctx(handle);
+    if (!c) return;
+    std::lock_guard<std::mutex> lock(c->loadedMutex);
+    c->loaded.reset();
+    c->viewingLoaded = false;
+}
+
+// ints: [vertices, triangles] of the loaded model; false when none.
+jboolean nativeLoadedInfo(JNIEnv* env, jobject, jlong handle, jintArray intsArr) {
+    auto* c = ctx(handle);
+    if (!c || !intsArr || env->GetArrayLength(intsArr) < 2) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(c->loadedMutex);
+    if (!c->loaded) return JNI_FALSE;
+    const jint i[2] = {static_cast<jint>(c->loaded->vertices.size()),
+                       static_cast<jint>(c->loaded->indices.size() / 3)};
+    env->SetIntArrayRegion(intsArr, 0, 2, i);
     return JNI_TRUE;
 }
 
@@ -572,7 +743,17 @@ JNINativeMethod kMethods[] = {
     {"resetNeuro", "(J)V", reinterpret_cast<void*>(nativeResetNeuro)},
     {"motionTracks", "(J[F)I", reinterpret_cast<void*>(nativeMotionTracks)},
     {"meshBounds", "(J[F)Z", reinterpret_cast<void*>(nativeMeshBounds)},
-    {"orbitView", "(JFFFF[F[F)Z", reinterpret_cast<void*>(nativeOrbitView)},
+    {"orbitView", "(JFFFFFF[F[F)Z", reinterpret_cast<void*>(nativeOrbitView)},
+    {"renderWorld", "(J[F[FIIIF)Z", reinterpret_cast<void*>(nativeRenderWorld)},
+    {"worldStats", "(J[F[I)V", reinterpret_cast<void*>(nativeWorldStats)},
+    {"exportPointCloud", "(JLjava/lang/String;)Z",
+     reinterpret_cast<void*>(nativeExportPointCloud)},
+    {"exportTrajectory", "(JLjava/lang/String;)Z",
+     reinterpret_cast<void*>(nativeExportTrajectory)},
+    {"loadModel", "(JLjava/lang/String;)Ljava/lang/String;",
+     reinterpret_cast<void*>(nativeLoadModel)},
+    {"closeLoaded", "(J)V", reinterpret_cast<void*>(nativeCloseLoaded)},
+    {"loadedInfo", "(J[I)Z", reinterpret_cast<void*>(nativeLoadedInfo)},
 };
 
 }  // namespace

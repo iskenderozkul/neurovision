@@ -75,10 +75,44 @@ object NativeRecon {
         yaw: Float,
         pitch: Float,
         zoom: Float,
+        panX: Float,
+        panY: Float,
         aspect: Float,
         viewMatrix: FloatArray,
         projectionMatrix: FloatArray
     ): Boolean
+
+    /**
+     * Free-orbit world render without the camera image. [flags] is a bit set
+     * of [WorldLayers]; [pointSize] in pixels for the point map.
+     */
+    external fun renderWorld(
+        handle: Long,
+        viewMatrix: FloatArray,
+        projectionMatrix: FloatArray,
+        width: Int,
+        height: Int,
+        flags: Int,
+        pointSize: Float
+    ): Boolean
+
+    /**
+     * floats: trajectory length (m), point-map integrate ms, perception fps.
+     * ints: visible points, cells, contour points, trajectory points,
+     * frames integrated, map full (0/1).
+     */
+    external fun worldStats(handle: Long, floats: FloatArray, ints: IntArray)
+
+    /** Binary PLY of the accumulated, measured point map. */
+    external fun exportPointCloud(handle: Long, path: String): Boolean
+
+    /** CSV of the camera path (ARCore world metres). */
+    external fun exportTrajectory(handle: Long, path: String): Boolean
+
+    /** Loads a PLY/OBJ for the in-app viewer; returns "" or an error. */
+    external fun loadModel(handle: Long, path: String): String
+    external fun closeLoaded(handle: Long)
+    external fun loadedInfo(handle: Long, ints: IntArray): Boolean
 
     /**
      * Runs the deterministic synthetic-scene mesh test in native code and
