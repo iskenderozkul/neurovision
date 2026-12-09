@@ -960,7 +960,7 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
                       "dyn=%.1f%% ms=%.0f prep=%.1f fuse=%.1f feed=%.1f dynms=%.1f "
                       "upd=%.1f pts=%d cells=%d ex=%.1f pos=%.2f,%.2f,%.2f lag=%.0f "
                       "K=%.1f,%.1f,%.1f,%.1f q=%.3f,%.3f,%.3f,%.3f "
-                      "seed=%d run=%d wskip=%d rel=%.2f ang=%.2f",
+                      "seed=%d run=%d wskip=%d rel=%.2f ang=%.2f pub=%.0f",
                       ts, frame.depthWidth, frame.depthHeight, feedW_, feedH_,
                       total > 0 ? 100.0 * valid / total : 0.0, gateText,
                       lastConfidenceThreshold_.load(),
@@ -986,7 +986,8 @@ bool Engine::processDepthFrame(const FrameInput& frame) {
                       static_cast<double>(frame.qz), static_cast<double>(frame.qw),
                       fuseSeeds_, fuseRuns_, fuseWarpSkips_,
                       static_cast<double>(lastRelLength_),
-                      static_cast<double>(lastRelAngle_));
+                      static_cast<double>(lastRelAngle_),
+                      tango_.lastPublishMs());
         pushDiag(line);
         if (start - lastQualitySeconds_ >= 4.f) {
             lastQualitySeconds_ = start;

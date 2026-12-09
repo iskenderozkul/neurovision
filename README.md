@@ -7,8 +7,14 @@
 
 ## ⬇ En güncel indirilebilir APK / Latest downloadable APK
 
-**En son sürüm:** **NeuroVision 0.2.0** (`versionCode 2`, debug APK, `com.neurovision.app`).  
-**Latest version:** **NeuroVision 0.2.0** (`versionCode 2`, debug APK, `com.neurovision.app`).
+**En son sürüm:** **NeuroVision 0.3.0** (`versionCode 3`, debug APK, `com.neurovision.app`).  
+**Latest version:** **NeuroVision 0.3.0** (`versionCode 3`, debug APK, `com.neurovision.app`).
+
+### 0.3.0 — Düzeltmeler / Fixes
+
+- **TR:** İlk telefon testinde (HONOR REA-NX9, `oturum_scan_20261209_143442.txt`) mesh ~100k üçgeni geçince işçi iş parçacığı kare başına 0.3–1.7 s harcıyordu (fps 50 → 1–15). Sebep: her 0.2 s tüm mesh birleştirilip kaynak/delik/blob temizliğinden geçiriliyordu. Bu iş artık ayrı bir yayın iş parçacığında, segment işaretçilerinin kopyası üzerinde çalışıyor; aralık ölçülen maliyete göre uzuyor. Log satırına `pub=` (ms) eklendi. Canlı ekrandaki "Görünüm" düğmesi artık kelime kelime kırılmıyor; sürüm canlı ekranda ve Tanı ekranında görünüyor.
+- **EN:** On the first phone test the worker spent 0.3–1.7 s per frame past ~100k triangles because the whole mesh was rebuilt and cleaned every 0.2 s. That now runs on a separate publisher thread over a pointer copy of the segments, with a cost-adaptive interval; the `dense` log line gains `pub=` (ms). The live view chip no longer wraps; the version is shown on the live and diagnostics screens.
+- Telefonda henüz ölçülmedi / not yet measured on a phone.
 
 ### 0.2.0 — Yenilikler / What's new
 

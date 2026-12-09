@@ -191,7 +191,57 @@ Intrinsics depthIntrinsics(const FrameInput& frame) {
 
 }  // namespace
 
+TangoRecon::TangoRecon() { startPublisher(); }
+
+void TangoRecon::startPublisher() {
+    std::lock_guard<std::mutex> lock(publishMutex_);
+    if (publisherRunning_) return;
+    publisherRunning_ = true;
+    publisher_ = std::thread(&TangoRecon::publisherLoop, this);
+}
+
+void TangoRecon::stopPublisher() {
+    {
+        std::lock_guard<std::mutex> lock(publishMutex_);
+        if (!publisherRunning_) return;
+        publisherRunning_ = false;
+        hasPublishJob_ = false;
+        publishJob_.clear();
+    }
+    publishCv_.notify_all();
+    if (publisher_.joinable()) publisher_.join();
+}
+
+void TangoRecon::publisherLoop() {
+    while (true) {
+        SegmentList job;
+        uint64_t jobGeneration = 0;
+        {
+            std::unique_lock<std::mutex> lock(publishMutex_);
+            publishCv_.wait(lock, [this] { return !publisherRunning_ || hasPublishJob_; });
+            if (!publisherRunning_) break;
+            job.swap(publishJob_);
+            jobGeneration = publishJobGeneration_;
+            hasPublishJob_ = false;
+            publishBusy_ = true;
+        }
+        const double start = nowSeconds();
+        std::shared_ptr<MeshData> mesh = buildSnapshot(job);
+        const size_t count = job.size();
+        job.clear();
+        if (generation_.load() == jobGeneration) {
+            storeSnapshot(mesh, count);
+            lastPublishMs_.store((nowSeconds() - start) * 1000.0);
+        }
+        {
+            std::lock_guard<std::mutex> lock(publishMutex_);
+            publishBusy_ = false;
+        }
+    }
+}
+
 TangoRecon::~TangoRecon() {
+    stopPublisher();
     if (!context_) return;
     TangoApi& a = api();
     if (a.ok && a.contextDestroy) a.contextDestroy(context_);
@@ -256,6 +306,7 @@ void TangoRecon::applyProfile(double resolution, double maxDepth, double minDept
         return;
     }
     TangoApi& a = api();
+    generation_.fetch_add(1);
     if (context_ && a.ok) a.contextDestroy(context_);
     context_ = nullptr;
     segments_.clear();
@@ -286,6 +337,7 @@ void TangoRecon::clearSnapshot() {
 }
 
 void TangoRecon::reset() {
+    generation_.fetch_add(1);
     TangoApi& a = api();
     if (context_ && a.ok) a.contextDestroy(context_);
     context_ = nullptr;
@@ -609,7 +661,7 @@ void TangoRecon::extractSegment(const std::array<int, 3>& key) {
         if (numFaces == 0) {
             auto it = segments_.find(key);
             if (it != segments_.end()) {
-                segmentVertices_ -= it->second.vertices.size();
+                segmentVertices_ -= it->second->vertices.size();
                 segments_.erase(it);
             }
         }
@@ -660,10 +712,10 @@ void TangoRecon::extractSegment(const std::array<int, 3>& key) {
         a.meshDestroy(&mesh);
         return;
     }
-    Segment& slot = segments_[key];
-    segmentVertices_ -= slot.vertices.size();
-    slot = std::move(segment);
-    segmentVertices_ += slot.vertices.size();
+    std::shared_ptr<const Segment>& slot = segments_[key];
+    if (slot) segmentVertices_ -= slot->vertices.size();
+    segmentVertices_ += segment.vertices.size();
+    slot = std::make_shared<const Segment>(std::move(segment));
     a.meshDestroy(&mesh);
 }
 
@@ -699,7 +751,7 @@ void TangoRecon::evictSegments() {
         if (segments_.size() <= targetSegments && segmentVertices_ <= targetVertices) break;
         auto it = segments_.find(item.second);
         if (it == segments_.end()) continue;
-        segmentVertices_ -= it->second.vertices.size();
+        segmentVertices_ -= it->second->vertices.size();
         segments_.erase(it);
         ++removed;
     }
@@ -710,18 +762,45 @@ void TangoRecon::evictSegments() {
 }
 
 bool TangoRecon::publishLocked() {
+    // Synchronous path (export): same build as the publisher thread.
+    SegmentList list;
+    list.reserve(segments_.size());
+    for (const auto& entry : segments_) list.push_back(entry.second);
+    const uint64_t gen = generation_.load();
+    const double start = nowSeconds();
+    std::shared_ptr<MeshData> mesh = buildSnapshot(list);
+    if (generation_.load() == gen) {
+        storeSnapshot(mesh, list.size());
+        lastPublishMs_.store((nowSeconds() - start) * 1000.0);
+    }
+    dirty_ = false;
+    lastPublishSeconds_ = nowSeconds();
+    return true;
+}
+
+void TangoRecon::storeSnapshot(const std::shared_ptr<MeshData>& mesh, size_t segmentCount) {
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        snapshot_ = mesh;
+    }
+    triangles_.store(static_cast<int>(mesh->triangleCount));
+    vertices_.store(static_cast<int>(mesh->vertices.size()));
+    segmentCount_.store(static_cast<int>(segmentCount));
+}
+
+std::shared_ptr<MeshData> TangoRecon::buildSnapshot(const SegmentList& list) {
     auto mesh = std::make_shared<MeshData>();
     size_t totalVertices = 0;
     size_t totalFaces = 0;
-    for (const auto& entry : segments_) {
-        totalVertices += entry.second.vertices.size();
-        totalFaces += entry.second.indices.size() / 3;
+    for (const auto& seg : list) {
+        totalVertices += seg->vertices.size();
+        totalFaces += seg->indices.size() / 3;
     }
     mesh->vertices.reserve(totalVertices);
     mesh->indices.reserve(totalFaces * 3);
 
-    for (const auto& entry : segments_) {
-        const Segment& segment = entry.second;
+    for (const auto& seg : list) {
+        const Segment& segment = *seg;
         const uint32_t base = static_cast<uint32_t>(mesh->vertices.size());
         mesh->vertices.insert(mesh->vertices.end(), segment.vertices.begin(),
                               segment.vertices.end());
@@ -730,8 +809,9 @@ bool TangoRecon::publishLocked() {
         }
     }
     mesh->triangleCount = static_cast<uint32_t>(totalFaces);
-    static uint32_t version = 1;
-    mesh->version = ++version;
+    // Shared by the publisher thread and the synchronous export path.
+    static std::atomic<uint32_t> version{1};
+    mesh->version = version.fetch_add(1) + 1;
 
     // Segment boundaries are where a surface looks cut in half: every cached
     // segment is an independent marching-cubes output, so the same wall can come
@@ -744,17 +824,7 @@ bool TangoRecon::publishLocked() {
     if (kEnableTaubinSmooth) smoothMesh(*mesh);
     recomputeVertexNormals(*mesh);
     mesh->triangleCount = static_cast<uint32_t>(mesh->indices.size() / 3);
-
-    {
-        std::lock_guard<std::mutex> lock(snapshotMutex_);
-        snapshot_ = mesh;
-    }
-    triangles_.store(static_cast<int>(mesh->triangleCount));
-    vertices_.store(static_cast<int>(mesh->vertices.size()));
-    segmentCount_.store(static_cast<int>(segments_.size()));
-    dirty_ = false;
-    lastPublishSeconds_ = nowSeconds();
-    return true;
+    return mesh;
 }
 
 void TangoRecon::weldMesh(MeshData& mesh) {
@@ -1143,8 +1213,35 @@ void TangoRecon::publish(bool force) {
     // grows visibly while the whole cached surface is not re-copied more often
     // than the worker can afford (the copy is up to 1 M vertices by the end of
     // a long scan, and it sits in the same thread that fuses depth).
-    if (!force && nowSeconds() - lastPublishSeconds_ < 0.20) return;
-    publishLocked();
+    if (force) {
+        publishLocked();
+        return;
+    }
+    // The interval also follows the measured build cost, so a large mesh is
+    // republished less often instead of keeping a core permanently busy.
+    const double interval = std::max(0.20, lastPublishMs_.load() * 0.002);
+    if (nowSeconds() - lastPublishSeconds_ < interval) return;
+    bool threaded = false;
+    {
+        std::lock_guard<std::mutex> lock(publishMutex_);
+        threaded = publisherRunning_;
+        if (threaded) {
+            // One build at a time; dirty_ stays set so the next frame retries.
+            if (publishBusy_ || hasPublishJob_) return;
+            publishJob_.clear();
+            publishJob_.reserve(segments_.size());
+            for (const auto& entry : segments_) publishJob_.push_back(entry.second);
+            publishJobGeneration_ = generation_.load();
+            hasPublishJob_ = true;
+            dirty_ = false;
+            lastPublishSeconds_ = nowSeconds();
+        }
+    }
+    if (threaded) {
+        publishCv_.notify_one();
+        return;
+    }
+    publishLocked();  // no publisher thread: inline build
 }
 
 std::shared_ptr<const MeshData> TangoRecon::mesh() const {

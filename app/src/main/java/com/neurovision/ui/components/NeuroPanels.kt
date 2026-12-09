@@ -416,7 +416,13 @@ fun LiveStatusOverlay(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(shape = RoundedCornerShape(14.dp), color = DarkSurface.copy(alpha = 0.82f)) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = DarkSurface.copy(alpha = 0.82f),
+                // The pill gives way first, so the view chip never wraps to
+                // one word per line (seen on a 1080 px wide HONOR screen).
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -458,8 +464,14 @@ fun LiveStatusOverlay(
                     }
                 }
             }
+            Spacer(Modifier.width(8.dp))
             Chip("Görünüm: $overlayLabel", CyanAccent, onCycleOverlay)
         }
+        Text(
+            text = "NeuroVision v${rememberAppVersion()}",
+            color = TextSecondary.copy(alpha = 0.8f),
+            fontSize = 10.sp
+        )
 
         val hint = when {
             !metrics.tracking ->
@@ -625,6 +637,12 @@ fun DiagnosticsPanel(
             fontWeight = FontWeight.Bold
         )
         Text(
+            text = "Sürüm ${rememberAppVersion()}",
+            color = CyanAccent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
             text = "Canlı ölçümler. Aynı değerler oturum loguna (scan_*.txt) da yazılır.",
             color = TextSecondary,
             fontSize = 11.sp
@@ -758,8 +776,27 @@ private fun Chip(label: String, tint: Color, onClick: () -> Unit) {
             color = tint,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
         )
+    }
+}
+
+/** versionName (versionCode) of the installed APK, e.g. "0.3.0 (3)". */
+@Composable
+fun rememberAppVersion(): String {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return androidx.compose.runtime.remember(context) {
+        runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            val code = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION") info.versionCode.toLong()
+            }
+            "${info.versionName ?: "?"} ($code)"
+        }.getOrDefault("?")
     }
 }
 

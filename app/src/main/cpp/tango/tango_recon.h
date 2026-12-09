@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -31,7 +33,7 @@ namespace recon {
 // fall back to its own integration path instead of failing to start.
 class TangoRecon {
 public:
-    TangoRecon() = default;
+    TangoRecon();
     ~TangoRecon();
 
     TangoRecon(const TangoRecon&) = delete;
@@ -78,6 +80,7 @@ public:
     int lastPointCount() const { return lastPointCount_.load(); }
     int lastUpdatedCells() const { return lastUpdatedCells_.load(); }
     uint64_t integratedFrames() const { return integrated_.load(); }
+    double lastPublishMs() const { return lastPublishMs_.load(); }
 
     // Extracts the whole surface in one consistent state for export.
     bool buildFullMesh(MeshData& out) const;
@@ -102,6 +105,7 @@ private:
     };
 
     bool publishLocked();
+    void storeSnapshot(const std::shared_ptr<MeshData>& mesh, size_t segmentCount);
     // Merges vertices that coincide across segment boundaries into single
     // representatives and averages the incident face normals into the vertex
     // normals, so a surface is one continuous, smoothly shaded mesh instead of
@@ -143,7 +147,10 @@ private:
     std::vector<float> cloudPoints_;
     std::vector<uint8_t> colorImage_;
 
-    std::map<std::array<int, 3>, Segment> segments_;
+    // Segments are immutable once extracted and shared by pointer, so handing
+    // the current set to the publisher thread is a copy of pointers, not of
+    // the geometry.
+    std::map<std::array<int, 3>, std::shared_ptr<const Segment>> segments_;
     size_t segmentVertices_ = 0;
     float lastCamera_[3] = {0.f, 0.f, 0.f};
     std::priority_queue<SegmentTask, std::vector<SegmentTask>, SegmentTaskGreater> pending_;
@@ -160,6 +167,31 @@ private:
     std::deque<std::array<int, 3>> deferred_;
     bool dirty_ = false;
     double lastPublishSeconds_ = 0.0;
+
+    // Consolidating the cache (concatenate, weld, fill rims, drop debris,
+    // normals) is O(whole mesh). On the worker it grew to 0.3-1.7 s per
+    // publish past ~100k triangles and starved depth fusion
+    // (oturum_scan_20261209_143442.txt). It now runs on its own thread over
+    // a pointer copy of the segment set; the worker only hands work over.
+    using SegmentList = std::vector<std::shared_ptr<const Segment>>;
+    // Touches no member state besides the immutable segments it is given, so
+    // it is safe on the publisher thread.
+    std::shared_ptr<MeshData> buildSnapshot(const SegmentList& list);
+    void publisherLoop();
+    void startPublisher();
+    void stopPublisher();
+    std::thread publisher_;
+    std::mutex publishMutex_;
+    std::condition_variable publishCv_;
+    bool publisherRunning_ = false;
+    bool publishBusy_ = false;
+    bool hasPublishJob_ = false;
+    SegmentList publishJob_;
+    uint64_t publishJobGeneration_ = 0;
+    // Bumped by reset/applyProfile so a build that started before the reset
+    // cannot overwrite the cleared snapshot with the old world.
+    std::atomic<uint64_t> generation_{0};
+    std::atomic<double> lastPublishMs_{0.0};
 
     mutable std::mutex snapshotMutex_;
     std::shared_ptr<const MeshData> snapshot_ = std::make_shared<MeshData>();
